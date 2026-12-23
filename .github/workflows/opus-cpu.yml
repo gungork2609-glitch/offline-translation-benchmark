@@ -1,0 +1,69 @@
+name: Synthetic direct OPUS translation benchmark
+on:
+  push:
+    branches: [martHA]
+    paths: ['.github/workflows/opus-cpu.yml']
+permissions:
+  contents: read
+jobs:
+  opus-cpu:
+    if: github.event.repository.private == false && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify reviewed synthetic source
+        run: |
+          set -euo pipefail
+          echo "5ef544c065ddefa6efc940b0afb7d6c9e73cf7198d532e979ee77cf9f92220ed  Synthetic_Benchmark_Source.zip" | sha256sum -c
+          unzip -q -o Synthetic_Benchmark_Source.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU-only dependencies
+        run: |
+          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          pip install --no-cache-dir transformers==4.51.3 huggingface_hub==0.30.2 safetensors==0.5.3 sentencepiece==0.2.0 sacremoses==0.1.1
+      - name: Verify and provision official model weights
+        run: |
+          python - <<'PY'
+          import hashlib, gc, shutil
+          from pathlib import Path
+          from huggingface_hub import HfApi, snapshot_download
+          from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+          import torch
+          models = [
+              ("Helsinki-NLP/opus-mt-tr-es", "9074939c0733897da388fdcdc9d534a1e4014016", "apache-2.0", "pytorch_model.bin", "fa7571bacbc932a3758a1f7d72bc48ed566b9319576a144d4f189e342ed09578", "opus-tr-es"),
+              ("Helsinki-NLP/opus-mt-tc-big-itc-tr", "2e1fff8a0bdb9431e995125928fdd394ca16b012", "cc-by-4.0", "model.safetensors", "8529a405fa97fffee48a86e134f494c41f6e72f1bb30ac1e59b372c5be842857", "opus-es-tr")
+          ]
+          for repo, rev, license_id, weights, digest, out in models:
+              info=HfApi().model_info(repo,revision=rev,files_metadata=True,token=False)
+              assert info.sha==rev and info.card_data.license==license_id
+              meta={f.rfilename:f for f in info.siblings}[weights]
+              assert meta.lfs.sha256==digest
+              src=Path(snapshot_download(repo,revision=rev,token=False,allow_patterns=[weights,"config.json","generation_config.json","source.spm","target.spm","vocab.json","tokenizer_config.json","special_tokens_map.json"]))
+              with open(src/weights,"rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()==digest
+              assert (src/weights).stat().st_size==meta.lfs.size
+              print(repo,rev,license_id,digest,flush=True)
+              tok=AutoTokenizer.from_pretrained(str(src),local_files_only=True,trust_remote_code=False)
+              model, details=AutoModelForSeq2SeqLM.from_pretrained(str(src),local_files_only=True,trust_remote_code=False,use_safetensors=weights.endswith(".safetensors"),weights_only=True,output_loading_info=True)
+              assert not any(details.get(k) for k in ["missing_keys","unexpected_keys","mismatched_keys","error_msgs"]),details
+              model.save_pretrained(out,safe_serialization=True)
+              tok.save_pretrained(out)
+              assert list(Path(out).glob("*.safetensors")) and not list(Path(out).glob("*.bin"))
+              del model,tok
+              gc.collect()
+          PY
+      - name: Compare the same 100 synthetic sentences with network disabled
+        run: |
+          python benchmark.py --kind opus --model-tr-es opus-tr-es --model-es-tr opus-es-tr --threads 2 --out opus-results.jsonl
+          python -c 'import json; r=[json.loads(l) for l in open("opus-results.jsonl")]; assert len(r)==100; print("Responses",sum(x["status"]=="ok" for x in r),"/100 (not accuracy)")'
+          cat opus-results.jsonl
