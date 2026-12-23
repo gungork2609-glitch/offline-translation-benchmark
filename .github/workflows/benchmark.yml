@@ -1,0 +1,85 @@
+name: Synthetic offline translation benchmark
+on:
+  push:
+    branches: [martHA]
+    paths: ['.github/workflows/benchmark.yml']
+permissions:
+  contents: read
+jobs:
+  android-baseline:
+    if: github.event.repository.private == false && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract reviewed synthetic source
+        run: |
+          echo "5ef544c065ddefa6efc940b0afb7d6c9e73cf7198d532e979ee77cf9f92220ed  Synthetic_Benchmark_Source.zip" | sha256sum -c
+          unzip -q -o Synthetic_Benchmark_Source.zip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+          cache-disabled: true
+      - name: Prepare Android SDK 31
+        run: |
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "emulator" "platform-tools" "system-images;android-31;google_apis;x86_64"
+          gradle :app:assembleDebug --no-daemon
+      - name: Download packs once and test offline
+        run: |
+          echo no | avdmanager create avd -n syntheticqa -k "system-images;android-31;google_apis;x86_64" --force
+          emulator -avd syntheticqa -no-window -no-snapshot -no-audio -gpu swiftshader_indirect > emulator.log 2>&1 &
+          adb wait-for-device
+          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "[:space:]")" = 1 ]; do sleep 3; done'
+          adb install app/build/outputs/apk/debug/app-debug.apk
+          adb shell am instrument -w -e mode prepare org.offlineqa.bench.offline/org.offlineqa.bench.OfflineBench | tee prepare.log
+          grep -q PREPARED prepare.log
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc wifi disable
+          adb shell svc data disable
+          sleep 3
+          adb shell am instrument -w -e mode bench org.offlineqa.bench.offline/org.offlineqa.bench.OfflineBench | tee bench.log
+          grep -q 'BENCH_DONE rows=100' bench.log
+          adb exec-out run-as org.offlineqa.bench.offline cat files/results.jsonl > mlkit-results.jsonl
+          python -c 'import json; x=[json.loads(l) for l in open("mlkit-results.jsonl")]; assert len(x)==100; print("Responses",sum(r["status"]=="ok" for r in x),"/100 (not accuracy)")'
+          cat mlkit-results.jsonl
+  direct-cpu:
+    if: github.event.repository.private == false && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract reviewed synthetic source
+        run: |
+          echo "5ef544c065ddefa6efc940b0afb7d6c9e73cf7198d532e979ee77cf9f92220ed  Synthetic_Benchmark_Source.zip" | sha256sum -c
+          unzip -q -o Synthetic_Benchmark_Source.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          pip install --no-cache-dir transformers==4.51.3 huggingface_hub==0.30.2 safetensors==0.5.3 sentencepiece==0.2.0
+      - name: Prepare pinned official local model using restricted weights-only load
+        run: python prepare_model.py | tee prepare-direct.log
+      - name: Run 100 synthetic cases with Python network blocked
+        run: |
+          python benchmark.py --kind m2m100 --model-tr-es safe-model --model-es-tr safe-model --threads 2 --out direct-results.jsonl | tee benchmark-direct.log
+          python -c 'import json; x=[json.loads(l) for l in open("direct-results.jsonl")]; assert len(x)==100; print("Responses",sum(r["status"]=="ok" for r in x),"/100 (not accuracy)")'
+          cat direct-results.jsonl
