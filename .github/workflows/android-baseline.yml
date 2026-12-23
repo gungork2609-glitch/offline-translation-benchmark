@@ -53,7 +53,7 @@ jobs:
           test -x "$sdk/emulator/emulator"
           "$sdk/emulator/emulator" -accel-check
       - name: Build synthetic app
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+        run: gradle :app:assembleDebug --no-daemon --stacktrace -Pandroid.useAndroidX=true
       - name: Download packs once and test offline
         run: |
           set -euo pipefail
